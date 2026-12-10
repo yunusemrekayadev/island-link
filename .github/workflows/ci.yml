@@ -1,0 +1,113 @@
+name: Island Link CI
+
+on:
+  push:
+    branches: [main, dev, test]
+  pull_request:
+    branches: [main, dev, test]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: island-link-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npx expo install --check
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test -- --coverage
+      - run: npm run build:bundle
+
+  database:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm --prefix backend ci
+      - run: docker compose --progress quiet -p island-link -f backend/compose.yml up -d --wait
+      - run: npm --prefix backend run migrate
+      - run: npm --prefix backend test
+        env:
+          ISLAND_LIVE_TEST: '1'
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      NODE_ENV: production
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+          cache-dependency-path: package-lock.json
+      - run: npm ci --include=dev
+      - run: npx expo prebuild --platform android --no-install
+      - run: install -D tool/ci_maven_repositories.init.gradle ~/.gradle/init.d/central-mirror.gradle
+      - run: ./gradlew :app:assembleRelease -PreactNativeArchitectures=x86_64 --console=plain
+        working-directory: android
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install emulator image
+        id: emulator
+        run: |
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          "$sdkmanager" --licenses < <(yes 2>/dev/null) >/dev/null
+          for image in '36 google_apis' '35 default' '34 google_apis'; do
+            read -r api target <<< "$image"
+            if "$sdkmanager" --install "system-images;android-$api;$target;x86_64"; then
+              echo "api=$api" >> "$GITHUB_OUTPUT"
+              echo "target=$target" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          exit 1
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: ${{ steps.emulator.outputs.api }}
+          target: ${{ steps.emulator.outputs.target }}
+          arch: x86_64
+          disable-animations: true
+          script: adb install android/app/build/outputs/apk/release/app-release.apk && python3 tool/android_smoke.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: island-link-android-x86-64
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+
+  preview:
+    name: Record verified preview
+    if: github.event_name != 'pull_request' && contains(fromJSON('["main", "dev", "test"]'), github.ref_name)
+    needs: [quality, database, android]
+    runs-on: ubuntu-24.04
+    environment: ${{ github.ref_name }}
+    steps:
+      - run: echo 'The Android emulator APK is available under Artifacts.' >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,12 @@
+node_modules/
+.expo/
+.expo-shared/
+dist/
+coverage/
+android/
+ios/
+.env
+.env.*
+!.env.example
+*.log
+__pycache__/
